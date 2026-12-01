@@ -1565,8 +1565,18 @@ function openRecord(id){
     <div class="kv"><span>수수료 (${pct(r.rate,0)})</span><b>${wonW(r.fee)}</b></div>
     ${r.memo?`<div class="kv"><span>메모</span><b>${esc(r.memo)}</b></div>`:''}
     <hr class="soft">
-    <div class="form-label">관리 인정 매출 수정 (수수료 자동 재계산)</div>
-    <input type="text" inputmode="numeric" id="edReal" class="form-control money" value="${won(r.real)}" oninput="fmtMoney(this)">
+    ${isAdmin()?`<div class="gridin">
+      <div><div class="form-label">날짜</div>
+        <input type="date" id="edDate" class="form-control" value="${r.date}"></div>
+      <div><div class="form-label">담당 선생님</div>
+        <select id="edTeacher" class="form-select">
+          ${db.users.filter(u=>u.active!==false).map(u=>`<option value="${u.id}" ${u.id===r.teacherId?'selected':''}>${esc(u.name)}</option>`).join('')}
+        </select></div>
+    </div>
+    <div class="hint mt-1">날짜를 바꾸면 그 달 정산으로 옮겨가고, 담당을 바꾸면 수수료도 함께 옮겨갑니다.</div>
+    <div class="form-label mt-2">관리 인정 매출 (수수료 자동 재계산)</div>`
+    :`<div class="form-label">관리 인정 매출</div>`}
+    <input type="text" inputmode="numeric" id="edReal" class="form-control money" value="${won(r.real)}" oninput="fmtMoney(this)" ${isAdmin()?'':'readonly'}>
     <div class="hint mt-1">회원권 차감액은 그대로 유지됩니다. 차감까지 되돌리려면 「관리 취소」를 사용하세요.</div>
     ${r.history?.length?`<hr class="soft"><div class="form-label">변경 이력</div>${r.history.map(h=>`<div class="hint">· ${esc(h)}</div>`).join('')}`:''}
   `, `${isAdmin()?`<button class="btn btn-ghost btn-sm" style="color:var(--bad);border-color:#f3c9c9"
@@ -1575,12 +1585,30 @@ function openRecord(id){
       <button class="btn btn-o btn-sm" onclick="saveRecordEdit('${r.id}')">저장</button>`);
 }
 function saveRecordEdit(id){
+  if(!adminOnly()) return;
   const r = db.records.find(x=>x.id===id); if(!r) return;
-  const v = num(document.getElementById('edReal').value);
-  if(v===r.real){ closeModal(); return; }
+  const v  = R(num(document.getElementById('edReal').value));
+  const dEl = document.getElementById('edDate'), tEl = document.getElementById('edTeacher');
+  const nd = (dEl && dEl.value) || r.date;
+  const nt = (tEl && tEl.value) || r.teacherId;
+  const changes = [];
+  if(nd!==r.date)        changes.push(`   날짜 :  ${r.date}  →  ${nd}`);
+  if(nt!==r.teacherId)   changes.push(`   담당 :  ${userName(r.teacherId)}  →  ${userName(nt)}`);
+  if(v!==r.real)         changes.push(`   인정매출 :  ${won(r.real)}원  →  ${won(v)}원`);
+  if(!changes.length){ closeModal(); return; }
+  const moveMonth = ymOf(nd)!==ymOf(r.date);
+  if(!confirm(`관리 기록을 수정합니다.\n\n${changes.join('\n')}\n\n`
+    + (moveMonth? `${ymText(ymOf(r.date))} 정산에서 빠지고 ${ymText(ymOf(nd))} 정산으로 옮겨갑니다.\n` : '')
+    + `수정하시겠습니까?`)) return;
   r.history = r.history||[];
-  r.history.push(`${nowKSTText()} 인정매출 ${won(r.real)}→${won(v)} (${currentUser.name})`);
-  r.real = R(v); r.fee = R(r.real * r.rate);
+  changes.forEach(c=>r.history.push(`${nowKSTText()}${c.replace(/^   /,' ')} (${currentUser.name})`));
+  r.date = nd;
+  if(nt!==r.teacherId){                       // 담당이 바뀌면 그 선생님 요율로 다시 계산
+    r.teacherId = nt;
+    const u = getUser(nt) || {};
+    r.rate = (u.rate ?? db.settings.defaultRate);
+  }
+  r.real = v; r.fee = R(r.real * r.rate);
   saveDB(); closeModal(); toast('수정되었습니다','ok'); renderAll();
 }
 /* 잘못 입력한 기록을 아예 지운다 — 회원권 차감도 되돌린다 */
