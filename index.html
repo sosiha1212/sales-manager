@@ -364,6 +364,7 @@ function normalize(d){
   (d.countProducts||[]).forEach(cp=>{
     if(!cp.programId){ const pg=d.programs.find(x=>x.minutes===cp.minutes); if(pg) cp.programId=pg.id; }
   });
+  if(!Array.isArray(d._del)) d._del = [];      // 삭제된 기록 표시(기기 간 병합용)
   // 근무형태 · 인센티브 필드
   (d.users||[]).forEach(u=>{
     if(!u.empType)        u.empType  = 'freelance';
@@ -378,6 +379,29 @@ function normalize(d){
     if(!m.programId){ const pg=d.programs.find(x=>x.minutes===m.minutes); if(pg) m.programId=pg.id; }
     if(m.unitList==null){ const pg=d.programs.find(x=>x.id===m.programId); m.unitList=pg?pg.price:0; }
   });
+  recomputeMships(d);
+  return d;
+}
+/* 회원권 잔액·남은 횟수를 '등록 시점 값 − 실제 차감 기록'으로 다시 계산한다.
+   여러 기기에서 동시에 입력해도 결과가 어긋나지 않는다. */
+function recomputeMships(d){
+  const byM = {};
+  (d.records||[]).forEach(r=>{
+    if(!r.membershipId || r.canceled) return;
+    const a = byM[r.membershipId] = byM[r.membershipId] || { amt:0, cnt:0 };
+    a.amt += (+r.deduct||0); a.cnt += (+r.units||0);
+  });
+  (d.memberships||[]).forEach(m=>{
+    const u = byM[m.id] || { amt:0, cnt:0 };
+    if(m.type==='prepaid'){
+      if(m.startBalance==null) m.startBalance = R((+m.balance||0) + u.amt);
+      m.balance = R(m.startBalance - u.amt);
+    } else {
+      if(m.startRemain==null) m.startRemain = R((+m.remain||0) + u.cnt);
+      m.remain = R(m.startRemain - u.cnt);
+      m.used   = R((+m.count||0) - m.remain);
+    }
+  });
   return d;
 }
 let db = normalize(loadLocal() || seedDB());
@@ -387,16 +411,48 @@ function saveDB(push=true){
   try{ localStorage.setItem(DB_KEY, JSON.stringify(db)); }catch(e){ toast('저장 공간 부족','bad'); }
   if (push) pushSupa();
 }
-let _pushTimer=null;
+/* id 기준 합치기 — 내 것이 우선, 상대에만 있는 건 그대로 가져온다 */
+function mergeById(mine, srv, deleted){
+  const gone = new Set(deleted||[]);
+  const out = [], seen = new Set();
+  (mine||[]).forEach(x=>{ if(x && x.id && !gone.has(x.id)){ out.push(x); seen.add(x.id); } });
+  (srv||[]).forEach(x=>{ if(x && x.id && !seen.has(x.id) && !gone.has(x.id)) out.push(x); });
+  return out;
+}
+/* 다른 기기가 그 사이에 저장한 내용을 지우지 않도록 합쳐서 올린다 */
+function mergeForPush(mine, srv){
+  if(!srv) return mine;
+  const del = [...new Set([...(mine._del||[]), ...(srv._del||[])])].slice(-500);
+  const out = Object.assign({}, srv, mine);          // 설정·계정 등은 내 것 기준
+  ['records','memberships','customers','workLogs','adjustments','settlements','pushSubs']
+    .forEach(k=>{ out[k] = mergeById(mine[k], srv[k], del); });
+  out._del = del;
+  return recomputeMships(out);
+}
+let _pushTimer=null, _pushing=false;
 function pushSupa(){
   clearTimeout(_pushTimer);
   _pushTimer = setTimeout(async ()=>{
     if(!_supa){ syncMsg('⚠️ 서버 연결 없음','#ffd8c6'); return; }
+    if(_pushing){ pushSupa(); return; }              // 저장 중이면 잠시 뒤 다시
+    _pushing = true;
     syncMsg('↻ 저장 중…','#fff');
-    const { error } = await _supa.from('app_data')
-      .upsert({ id:ROW_ID, data:db, updated_at:new Date().toISOString() });
-    if (error){ console.warn(error); syncMsg('⚠️ 서버 저장 실패','#ffd8c6'); }
-    else syncMsg('☁️ 저장됨','#fff');
+    try{
+      // 올리기 직전에 서버를 한 번 읽어 다른 기기 입력과 합친다
+      const { data: cur } = await _supa.from('app_data').select('data').eq('id',ROW_ID);
+      const srv = cur && cur[0] && cur[0].data;
+      if (srv && (srv._savedAt||'') > (db._lastMerged||'')){
+        db = mergeForPush(db, srv);
+      }
+      db._savedAt = new Date().toISOString();
+      db._lastMerged = db._savedAt;
+      try{ localStorage.setItem(DB_KEY, JSON.stringify(db)); }catch(e){}
+      const { error } = await _supa.from('app_data')
+        .upsert({ id:ROW_ID, data:db, updated_at:db._savedAt });
+      if (error){ console.warn(error); syncMsg('⚠️ 서버 저장 실패','#ffd8c6'); }
+      else { _lastSync = Date.now(); syncMsg(_realtime?'⚡ 실시간':'☁️ 저장됨','#fff'); }
+    }catch(e){ console.warn(e); syncMsg('⚠️ 서버 저장 실패','#ffd8c6'); }
+    _pushing = false;
   }, 150);
 }
 let _lastSync = 0, _realtime = false;
@@ -405,7 +461,10 @@ function applyServerData(srv, force){
   const sT = srv._savedAt||'', lT = db._savedAt||'';
   if (!(sT > lT || (force && sT >= lT))) return false;
   const beforeIds = new Set(db.records.map(r=>r.id));
+  const keepDel = db._del||[];
   db = normalize(srv);
+  db._del = [...new Set([...(db._del||[]), ...keepDel])].slice(-500);
+  db._lastMerged = sT;
   try{ localStorage.setItem(DB_KEY, JSON.stringify(db)); }catch(e){}
   _lastSync = Date.now();
   syncMsg(_realtime?'⚡ 실시간':'☁️ 동기화됨','#fff');
@@ -1528,6 +1587,7 @@ function deleteRecord(id){
   if(!confirm(`이 기록을 완전히 삭제합니다.\n\n${custName(r.customerId)} · ${recProgText(r)} · 인정매출 ${wonW(r.real)}\n${back}\n\n기록이 남지 않습니다. 이력을 남기려면 「관리 취소」를 쓰세요.`)) return;
   if(!r.canceled) applyMship(r, -1);                 // 차감 복원
   db.records = db.records.filter(x=>x.id!==id);
+  (db._del = db._del||[]).push(id);                  // 다른 기기에서 되살아나지 않게
   saveDB(); closeModal(); toast('삭제되었습니다','ok'); renderAll();
 }
 function cancelRecord(id){
@@ -1983,7 +2043,10 @@ function openCustDetail(id){
           <div class="kv"><span>1회 인정 매출</span><b class="num">${wonW(countUnit(m.price,m.count))}</b></div>
         `}
         <div class="hint mt-1">${m.date} · ${esc(storeName(m.storeId))} 구매${m.sellerId?` · 판매 ${esc(userName(m.sellerId))}`:''}${mshipIncOf(m)?` (인센티브 ${won(mshipIncOf(m))}원)`:''}</div>
-        ${isAdmin()?`<button class="btn btn-ghost btn-xs mt-1" onclick="voidMship('${m.id}')">회원권 삭제</button>`:''}
+        ${isAdmin()?`<div class="d-flex gap-2 mt-1">
+          <button class="btn btn-ghost btn-xs" onclick="editMship('${m.id}')"><i class="bi bi-pencil"></i> 수정</button>
+          <button class="btn btn-ghost btn-xs" style="color:var(--bad);border-color:#f3c9c9" onclick="voidMship('${m.id}')"><i class="bi bi-trash"></i> 삭제</button>
+        </div>`:''}
       </div>`; }).join('') : '<div class="hint">보유한 회원권이 없습니다.</div>'}
     <hr class="soft">
     <div class="form-label">관리 이력 (최근 30건)</div>
@@ -2148,7 +2211,7 @@ function saveMship(){
     const bal = SELL.carry ? R(SELL.balance||SELL.total) : R(SELL.total);
     if(bal<=0||bal>SELL.total){ toast('남은 잔액을 확인하세요','bad'); return; }
     const stdP = db.prepaidProducts.find(x=>x.total===R(SELL.total) && x.active!==false);
-    db.memberships.push({ ...base, type:'prepaid', paid:R(SELL.paid), total:R(SELL.total), balance:bal,
+    db.memberships.push({ ...base, type:'prepaid', paid:R(SELL.paid), total:R(SELL.total), balance:bal, startBalance:bal,
                           listPaid: R(SELL.listPaid || (stdP?stdP.paid:SELL.paid)),
                           incentive:R(SELL.paid*sRate) });
   } else {
@@ -2157,7 +2220,7 @@ function saveMship(){
     if(rem<=0||rem>SELL.count){ toast('남은 횟수를 확인하세요','bad'); return; }
     db.memberships.push({ ...base, type:'count', count:R(SELL.count), programId:SELL.programId,
                           minutes:progMin(SELL.programId), unitList:progPrice(SELL.programId),
-                          price:R(SELL.price), remain:rem, used:R(SELL.count)-rem,
+                          price:R(SELL.price), remain:rem, startRemain:rem, used:R(SELL.count)-rem,
                           listSale: R(SELL.listSale || (db.countProducts.find(x=>x.programId===SELL.programId && x.count===R(SELL.count) && x.active!==false)||{}).price || SELL.price),
                           incentive:R(SELL.price*sRate) });
   }
@@ -2172,9 +2235,107 @@ function saveMship(){
   renderAll();
 }
 function voidMship(id){
-  if(!confirm('이 회원권을 삭제합니다. 이미 사용한 관리 기록은 그대로 남습니다.')) return;
-  const m=getMship(id); if(m){ m.status='void'; saveDB(); }
-  closeModal(); toast('삭제되었습니다','ok'); renderCust();
+  if(!adminOnly()) return;
+  const m=getMship(id); if(!m) return;
+  const used = db.records.filter(r=>r.membershipId===id && !r.canceled).length;
+  const inc  = mshipIncOf(m);
+  const what = m.type==='prepaid' ? `정액 ${won(m.paid/10000)}만원권 (잔액 ${won(m.balance)}원)`
+                                  : `${progText(m.programId)} ${m.count}회권 (${m.remain}회 남음)`;
+  const ok = confirm(`회원권을 삭제합니다.\n\n`
+    + `   고객 :  ${custName(m.customerId)}\n`
+    + `   회원권 :  ${what}\n`
+    + `   결제 수입 :  −${won(mshipAmount(m))}원\n`
+    + (inc? `   ${userName(m.sellerId)} 판매 인센티브 :  −${won(inc)}원\n` : '')
+    + (used? `\n이 회원권으로 받은 관리 ${used}건은 기록에 그대로 남습니다.\n` : '')
+    + `\n삭제하시겠습니까?`);
+  if(!ok) return;
+  m.status='void'; saveDB();
+  closeModal(); toast('삭제되었습니다','ok'); renderAll();
+}
+
+/* 회원권 수정 — 금액을 잘못 넣었을 때 */
+function editMship(id){
+  if(!adminOnly()) return;
+  const m=getMship(id); if(!m) return;
+  const pre = m.type==='prepaid';
+  modal(`회원권 수정 · ${esc(custName(m.customerId))}`, `
+    <div class="gridin">
+      <div><div class="form-label">결제일</div>
+        <input type="date" id="emDate" class="form-control" value="${m.date}"></div>
+      <div><div class="form-label">지점</div>
+        <select id="emStore" class="form-select">${db.stores.map(st=>`<option value="${st.id}" ${st.id===m.storeId?'selected':''}>${esc(st.name)}</option>`).join('')}</select></div>
+    </div>
+    <div class="form-label mt-2">판매한 선생님</div>
+    <select id="emSeller" class="form-select">
+      ${db.users.filter(u=>u.active!==false).map(u=>`<option value="${u.id}" ${u.id===m.sellerId?'selected':''}>${esc(u.name)} · 인센티브 ${pct(u.mshipRate||0,1)}</option>`).join('')}
+    </select>
+    ${pre? `
+      <div class="gridin mt-2">
+        <div><div class="form-label">실제 결제액</div>
+          <input type="text" inputmode="numeric" id="emPaid" class="form-control money" value="${won(m.paid)}" oninput="fmtMoney(this)"></div>
+        <div><div class="form-label">총 사용 가능액</div>
+          <input type="text" inputmode="numeric" id="emTotal" class="form-control money" value="${won(m.total)}" oninput="fmtMoney(this)"></div>
+      </div>
+      <div class="mt-2"><div class="form-label">남은 잔액</div>
+        <input type="text" inputmode="numeric" id="emRemain" class="form-control money" value="${won(m.balance)}" oninput="fmtMoney(this)"></div>
+      <div class="mt-2"><div class="form-label">수수료 기준 정가 <span class="hint">할인 판매했을 때의 정가</span></div>
+        <input type="text" inputmode="numeric" id="emList" class="form-control money" value="${won(m.listPaid||m.paid)}" oninput="fmtMoney(this)"></div>`
+    : `
+      <div class="gridin mt-2">
+        <div><div class="form-label">총 횟수</div>
+          <input type="number" id="emCount" class="form-control" value="${m.count}"></div>
+        <div><div class="form-label">남은 횟수</div>
+          <input type="number" id="emRemain" class="form-control" value="${m.remain}"></div>
+      </div>
+      <div class="mt-2"><div class="form-label">판매가</div>
+        <input type="text" inputmode="numeric" id="emPaid" class="form-control money" value="${won(m.price)}" oninput="fmtMoney(this)"></div>
+      <div class="mt-2"><div class="form-label">수수료 기준 정가</div>
+        <input type="text" inputmode="numeric" id="emList" class="form-control money" value="${won(m.listSale||m.price)}" oninput="fmtMoney(this)"></div>`}
+    <div class="mt-2"><div class="form-label">판매 인센티브 (원) <span class="hint">비우면 요율로 자동 계산</span></div>
+      <input type="text" inputmode="numeric" id="emInc" class="form-control money" value="${won(m.incentive||0)}" oninput="fmtMoney(this)"></div>
+    <label class="d-flex align-items-center gap-2 mt-2" style="font-size:.86rem">
+      <input type="checkbox" id="emCarry" ${m.carry?'checked':''}> 이월 등록 <span class="hint">(결제 수입·인센티브에서 제외)</span></label>
+    <div class="hint mt-2">이미 저장된 관리 기록의 금액은 바뀌지 않습니다. 앞으로의 계산에만 적용됩니다.</div>
+  `, `<button class="btn btn-ghost btn-sm" style="color:var(--bad);border-color:#f3c9c9" onclick="voidMship('${id}')">
+        <i class="bi bi-trash"></i> 삭제</button>
+      <button class="btn btn-o btn-sm" onclick="saveMshipEdit('${id}')">저장</button>`);
+}
+function saveMshipEdit(id){
+  if(!adminOnly()) return;
+  const m=getMship(id); if(!m) return;
+  const g=x=>document.getElementById(x);
+  const carry = g('emCarry').checked;
+  const inc   = R(num(g('emInc').value));
+  const before = m.type==='prepaid'
+    ? `${won(m.paid)}원 / 잔액 ${won(m.balance)}원 / 인센티브 ${won(m.incentive||0)}원`
+    : `${won(m.price)}원 / ${m.remain}회 남음 / 인센티브 ${won(m.incentive||0)}원`;
+  if(m.type==='prepaid'){
+    const paid=R(num(g('emPaid').value)), total=R(num(g('emTotal').value)), bal=R(num(g('emRemain').value));
+    if(paid<=0||total<=0){ toast('금액을 확인하세요','bad'); return; }
+    if(bal<0||bal>total){ toast('잔액이 총액을 넘을 수 없습니다','bad'); return; }
+    const after = `${won(paid)}원 / 잔액 ${won(bal)}원 / 인센티브 ${won(carry?0:inc)}원`;
+    if(!confirm(`회원권을 수정합니다.\n\n   현재 :  ${before}\n   변경 :  ${after}\n\n저장하시겠습니까?`)) return;
+    const usedAmt = db.records.filter(r=>r.membershipId===id && !r.canceled)
+                      .reduce((a,r)=>a+(+r.deduct||0),0);
+    Object.assign(m,{ paid, total, balance:bal, startBalance:R(bal+usedAmt),
+                      listPaid:R(num(g('emList').value))||paid });
+  } else {
+    const cnt=R(num(g('emCount').value)), rem=R(num(g('emRemain').value)), price=R(num(g('emPaid').value));
+    if(cnt<=0||price<=0){ toast('횟수와 금액을 확인하세요','bad'); return; }
+    if(rem<0||rem>cnt){ toast('남은 횟수가 총 횟수를 넘을 수 없습니다','bad'); return; }
+    const after = `${won(price)}원 / ${rem}회 남음 / 인센티브 ${won(carry?0:inc)}원`;
+    if(!confirm(`회원권을 수정합니다.\n\n   현재 :  ${before}\n   변경 :  ${after}\n\n저장하시겠습니까?`)) return;
+    const usedCnt = db.records.filter(r=>r.membershipId===id && !r.canceled)
+                      .reduce((a,r)=>a+(+r.units||0),0);
+    Object.assign(m,{ count:cnt, remain:rem, used:cnt-rem, startRemain:R(rem+usedCnt),
+                      price, listSale:R(num(g('emList').value))||price });
+  }
+  m.date = g('emDate').value || m.date;
+  m.storeId = g('emStore').value;
+  m.sellerId = g('emSeller').value;
+  m.carry = carry;
+  m.incentive = carry ? 0 : inc;
+  saveDB(); closeModal(); toast('수정되었습니다','ok'); renderAll();
 }
 </script>
 <script>
@@ -2293,9 +2454,11 @@ function settleCardHTML(s, ym){
     </details>`:''}
     ${s.msList.length?`<details class="acc mt-2" style="border-color:#f1ece9">
       <summary style="font-size:.78rem">회원권 판매 내역 ${s.msList.length}건</summary>
-      ${s.msList.map(m=>`<div class="hint d-flex justify-content-between mt-1">
+      ${s.msList.map(m=>`<div class="hint d-flex justify-content-between align-items-center mt-1">
         <span>· ${m.date.slice(5)} ${esc(custName(m.customerId))} ${m.type==='prepaid'?`정액 ${won(m.paid/10000)}만원권`:`${esc(progText(m.programId))} ${m.count}회권`}</span>
-        <span class="num">${won(mshipAmount(m))}원 → +${won(mshipIncOf(m))}원</span></div>`).join('')}
+        <span class="num">${won(mshipAmount(m))}원 → +${won(mshipIncOf(m))}원
+        ${isAdmin()?`<i class="bi bi-pencil ms-2" style="cursor:pointer;color:var(--o)" onclick="editMship('${m.id}')"></i>
+          <i class="bi bi-x-circle ms-1" style="cursor:pointer;color:var(--bad)" onclick="voidMship('${m.id}')"></i>`:''}</span></div>`).join('')}
     </details>`:''}
 
     ${s.adjs.length?`<div class="mt-2">${s.adjs.map(a=>`<div class="hint d-flex justify-content-between">
@@ -2411,9 +2574,15 @@ function approveAdj(id, ok){
   saveDB(); toast(ok?'승인되었습니다':'반려되었습니다','ok'); renderSettle();
 }
 function delAdj(id){
-  if(!confirm('이 항목을 삭제할까요?')) return;
+  if(!adminOnly()) return;
+  const a = db.adjustments.find(x=>x.id===id); if(!a) return;
+  if(!confirm(`추가 지급·공제 항목을 삭제합니다.\n\n`
+    + `   ${userName(a.teacherId)} · ${a.date}\n`
+    + `   ${a.reason} :  ${a.amount>0?'+':'−'}${won(Math.abs(a.amount))}원\n\n`
+    + `이번 달 지급액에서 바로 빠집니다. 삭제하시겠습니까?`)) return;
   db.adjustments = db.adjustments.filter(x=>x.id!==id);
-  saveDB(); renderSettle();
+  (db._del = db._del||[]).push(id);
+  saveDB(); toast('삭제되었습니다','ok'); renderSettle();
 }
 function togglePaid(tid, ym){
   let s=db.settlements.find(x=>x.teacherId===tid&&x.ym===ym);
