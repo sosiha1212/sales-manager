@@ -943,11 +943,16 @@ function closeModal(){ _mdl?.hide(); }
    → 이후 가격·수수료율을 바꿔도 과거 정산은 변하지 않는다.
    ═════════════════════════════════════════════════ */
 
-// 고객의 사용 가능한 회원권
+// 고객이 쓸 수 있는 회원권 — 본인 것 + 가족이 공유해 준 것
 function activeMships(custId){
-  return db.memberships.filter(m=>m.customerId===custId && m.status!=='void' &&
+  return db.memberships.filter(m=>
+    (m.customerId===custId || (m.sharedWith||[]).includes(custId)) &&
+    m.status!=='void' &&
     (m.type==='prepaid' ? m.balance>0 : m.remain>0));
 }
+const isShared   = (m,custId) => m && m.customerId!==custId;
+const sharedText = m => (m.sharedWith||[]).length
+  ? `${custName(m.customerId)} 외 ${(m.sharedWith||[]).map(custName).join(', ')}` : custName(m.customerId);
 function mshipLabel(m){
   if(m.type==='prepaid')
     return `정액 ${won(m.paid/10000)}만원권 · 잔액 ${won(m.balance)}원 (실매출 ${pct(1-effDiscount(mshipFeeBase(m),m.total),2)} 적용)`;
@@ -1327,16 +1332,17 @@ function payChooserHTML(){
   const need = curPrice();
   const list = (t==='prepaid'?pre:cnt).map(m=>{
     const on = IN.mshipId===m.id;
+    const fam = isShared(m, IN.custId) ? ` <span class="badge-s badge-b">${esc(custName(m.customerId))}님 회원권</span>` : '';
     if(m.type==='prepaid'){
       const base = mshipFeeBase(m);
       const real = prepaidReal(need, base, m.total);
-      return payCard('m:'+m.id, on, `정액 ${won(m.paid/10000)}만원권`,
+      return payCard('m:'+m.id, on, `정액 ${won(m.paid/10000)}만원권`+fam,
         `잔액 ${won(m.balance)}원 · 실질할인 ${pct(effDiscount(base,m.total),2)}`
         + (base!==m.paid?` <span style="color:var(--ok)">정가기준</span>`:''),
         m.balance<need ? '<span style="color:var(--bad)">잔액 부족</span>' : `이 관리 ${won(real)}원 인정`);
     }
     const unit = countUnit(countFeeBase(m), m.count);
-    return payCard('m:'+m.id, on, `${esc(progText(m.programId))} ${m.count}회권`,
+    return payCard('m:'+m.id, on, `${esc(progText(m.programId))} ${m.count}회권`+fam,
       `${m.remain}회 남음 · 1회 ${won(unit)}원${m.programId===IN.serviceId?'':' · 다른 관리'}`,
       `이 관리 ${won(unit)}원 인정`);
   }).join('');
@@ -1457,7 +1463,8 @@ function calcPanelHTML(){
       ${IN.payType==='prepaid'&&m?`<span class="badge-s">실질 할인 ${pct(effDiscount(mshipFeeBase(m),m.total),2)}</span>`:''}
       ${IN.payType==='count'&&m?`<span class="badge-s">할인 ${pct(countDisc(countFeeBase(m),m.count,mshipList(m)),2)}</span>`:''}
     </div>
-    <div class="calc-row"><span>사용 회원권</span><b>${m?esc(m.type==='prepaid'?`정액 ${won(m.paid/10000)}만원권`:`${progText(m.programId)} ${m.count}회권`):'단건 결제'}</b></div>
+    <div class="calc-row"><span>사용 회원권</span><b>${m?esc(m.type==='prepaid'?`정액 ${won(m.paid/10000)}만원권`:`${progText(m.programId)} ${m.count}회권`):'단건 결제'}${
+      (m && isShared(m, IN.custId))?` <span class="badge-s badge-b">${esc(custName(m.customerId))}님 것</span>`:''}</b></div>
     <div class="calc-row"><span>관리 인정 매출</span><b style="font-size:1.1rem;color:var(--o)">${wonW(c.real)}</b></div>
     <div class="calc-row"><span>선생님 ${feeLabel(u)} (${pct(c.rate,0)})</span><b>${wonW(c.fee)}</b></div>
     ${isAdmin()?`<div class="calc-row"><span>매장 몫</span><b>${wonW(store)}</b></div>`:''}
@@ -1997,7 +2004,10 @@ function renderCust(){
     ${cs.length?`<div class="scroll-x"><table class="tbl">
       <tr><th>고객</th><th class="r">정액권 잔액</th><th class="r">남은 횟수</th><th class="r">누적 결제</th><th class="r">누적 관리매출</th><th class="r">방문</th><th class="r">최근</th></tr>
       ${cs.map(x=>`<tr onclick="openCustDetail('${x.c.id}')" style="cursor:pointer">
-        <td>${lvlDot(custLevel(x.c.id))} <b>${esc(x.c.name)}</b><div class="hint">${esc(storeName(x.c.storeId))}${x.c.phone?' · '+esc(x.c.phone):''}</div></td>
+        <td>${lvlDot(custLevel(x.c.id))} <b>${esc(x.c.name)}</b>${
+          db.memberships.some(m=>m.status!=='void' && (m.sharedWith||[]).includes(x.c.id))
+            ? ' <span class="badge-s badge-b">가족 공유</span>' : ''}
+          <div class="hint">${esc(storeName(x.c.storeId))}${x.c.phone?' · '+esc(x.c.phone):''}</div></td>
         <td class="r num" ${x.balLv?`style="color:${LVL[x.balLv].c};font-weight:800"`:''}>${x.bal?won(x.bal):'<span class="hint">–</span>'}</td>
         <td class="r num" ${x.cntLv?`style="color:${LVL[x.cntLv].c};font-weight:800"`:''}>${x.cnt?x.cnt+'회':'<span class="hint">–</span>'}</td>
         <td class="r num">${x.st.paid?won(x.st.paid):'<span class="hint">–</span>'}</td>
@@ -2010,7 +2020,7 @@ function renderCust(){
 
 function openCustDetail(id){
   const c = db.customers.find(x=>x.id===id); if(!c) return;
-  const ms = db.memberships.filter(m=>m.customerId===id && m.status!=='void')
+  const ms = db.memberships.filter(m=>(m.customerId===id || (m.sharedWith||[]).includes(id)) && m.status!=='void')
              .sort((a,b)=>b.date.localeCompare(a.date));
   const rs = db.records.filter(r=>r.customerId===id).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,30);
   modal(esc(c.name), `
@@ -2043,6 +2053,9 @@ function openCustDetail(id){
           <div class="kv"><span>1회 인정 매출</span><b class="num">${wonW(countUnit(m.price,m.count))}</b></div>
         `}
         <div class="hint mt-1">${m.date} · ${esc(storeName(m.storeId))} 구매${m.sellerId?` · 판매 ${esc(userName(m.sellerId))}`:''}${mshipIncOf(m)?` (인센티브 ${won(mshipIncOf(m))}원)`:''}</div>
+        ${isShared(m,id)?`<div class="hint" style="color:var(--blue)"><i class="bi bi-people-fill"></i> ${esc(custName(m.customerId))}님 회원권을 함께 사용 중</div>`:''}
+        ${(m.sharedWith||[]).length?`<div class="hint" style="color:var(--blue)"><i class="bi bi-people-fill"></i> 함께 쓰는 분: ${esc((m.sharedWith||[]).map(custName).join(', '))}</div>`:''}
+        ${(isAdmin() && !isShared(m,id))?`<button class="btn btn-ghost btn-xs mt-1" onclick="openShare('${m.id}')"><i class="bi bi-people"></i> 가족 공유</button>`:''}
         ${isAdmin()?`<div class="d-flex gap-2 mt-1">
           <button class="btn btn-ghost btn-xs" onclick="editMship('${m.id}')"><i class="bi bi-pencil"></i> 수정</button>
           <button class="btn btn-ghost btn-xs" style="color:var(--bad);border-color:#f3c9c9" onclick="voidMship('${m.id}')"><i class="bi bi-trash"></i> 삭제</button>
@@ -2253,6 +2266,44 @@ function voidMship(id){
   closeModal(); toast('삭제되었습니다','ok'); renderAll();
 }
 
+/* 가족 공유 — 한 회원권을 여러 명이 같이 쓸 때 */
+function openShare(id){
+  if(!adminOnly()) return;
+  const m = getMship(id); if(!m) return;
+  const cur = m.sharedWith||[];
+  const others = db.customers.filter(c=>c.id!==m.customerId)
+    .sort((a,b)=> (cur.includes(b.id)?1:0)-(cur.includes(a.id)?1:0) || a.name.localeCompare(b.name));
+  modal(`가족 공유 · ${esc(custName(m.customerId))}님 회원권`, `
+    <div class="kv"><span>회원권</span><b>${m.type==='prepaid'
+      ? `정액 ${won(m.paid/10000)}만원권 · 잔액 ${won(m.balance)}원`
+      : `${esc(progText(m.programId))} ${m.count}회권 · ${m.remain}회 남음`}</b></div>
+    <div class="hint mt-2 mb-2">함께 쓸 가족을 고르면, 그분을 관리할 때도 <b>이 회원권에서 차감</b>됩니다.
+      관리 기록은 실제로 받은 분 이름으로 남습니다.</div>
+    <input class="form-control mb-2" placeholder="이름 검색" oninput="filterShare(this.value)">
+    <div id="shareList" style="max-height:46vh;overflow:auto">
+      ${others.map(c=>`<label class="d-flex align-items-center gap-2 py-1 share-row" data-name="${esc(c.name)}" style="font-size:.9rem">
+        <input type="checkbox" class="shareChk" value="${c.id}" ${cur.includes(c.id)?'checked':''}>
+        <span>${esc(c.name)}<span class="hint"> ${esc(storeName(c.storeId))}</span></span></label>`).join('')
+        || '<div class="hint">등록된 다른 고객이 없습니다.</div>'}
+    </div>
+  `, `<button class="btn btn-o btn-sm" onclick="saveShare('${id}')">저장</button>`);
+}
+function filterShare(q){
+  q=(q||'').trim();
+  document.querySelectorAll('.share-row').forEach(r=>{
+    r.style.display = (!q || (r.dataset.name||'').includes(q)) ? '' : 'none';
+  });
+}
+function saveShare(id){
+  if(!adminOnly()) return;
+  const m = getMship(id); if(!m) return;
+  const picked = [...document.querySelectorAll('.shareChk:checked')].map(c=>c.value);
+  m.sharedWith = picked;
+  saveDB(); closeModal();
+  toast(picked.length? `${picked.map(custName).join(', ')} 님과 공유합니다` : '공유를 해제했습니다','ok');
+  renderAll();
+}
+
 /* 회원권 수정 — 금액을 잘못 넣었을 때 */
 function editMship(id){
   if(!adminOnly()) return;
@@ -2298,6 +2349,7 @@ function editMship(id){
     <div class="hint mt-2">이미 저장된 관리 기록의 금액은 바뀌지 않습니다. 앞으로의 계산에만 적용됩니다.</div>
   `, `<button class="btn btn-ghost btn-sm" style="color:var(--bad);border-color:#f3c9c9" onclick="voidMship('${id}')">
         <i class="bi bi-trash"></i> 삭제</button>
+      <button class="btn btn-ghost btn-sm" onclick="openShare('${id}')"><i class="bi bi-people"></i> 가족 공유</button>
       <button class="btn btn-o btn-sm" onclick="saveMshipEdit('${id}')">저장</button>`);
 }
 function saveMshipEdit(id){
