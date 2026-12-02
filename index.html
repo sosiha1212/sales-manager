@@ -140,7 +140,12 @@ details.acc[open]>summary::after{content:"\F286"}
            display:flex;flex-direction:column;gap:2px;overflow:hidden}
 .cal .cell.off{background:#fbf9f8;border-style:dashed;opacity:.55}
 .cal .cell.has{border-color:var(--o-line);background:#fffaf6;cursor:pointer}
+.cal .cell{cursor:pointer}
+.cal .cell.off{cursor:default}
 .cal .cell.today{box-shadow:inset 0 0 0 2px var(--o)}
+.cal .cell.sel{background:var(--o);border-color:var(--o)}
+.cal .cell.sel .d,.cal .cell.sel .amt,.cal .cell.sel .nm,.cal .cell.sel .sold{color:#fff}
+.cal .sold{font-size:.62rem;font-weight:700;color:#2f7d5b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cal .d{font-size:.68rem;font-weight:800;color:var(--mut)}
 .cal .amt{font-size:.7rem;font-weight:800;color:var(--o);font-variant-numeric:tabular-nums}
 .cal .nm{font-size:.62rem;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1882,40 +1887,70 @@ function drawTeacherCharts(ym, sid){
 /* ═══════════════════════════════════════════════════
    캘린더 — 선생님별 일자별 매출 · 고객
    ═══════════════════════════════════════════════════ */
-let CAL = { ym:null, teacherId:null, storeId:'' };
+let CAL = { ym:null, teacherId:null, storeId:'', sel:null };
+/* 회원권 판매 (이월 등록 제외) — 판매한 선생님 기준 */
+function soldMships({ym, date, teacherId, storeId}={}){
+  return db.memberships.filter(m=> m.status!=='void' && !m.carry
+    && (!ym || ymOf(m.date)===ym) && (!date || m.date===date)
+    && (!teacherId || m.sellerId===teacherId) && (!storeId || m.storeId===storeId))
+    .sort((a,b)=>a.date.localeCompare(b.date));
+}
+function mshipLabel(m){
+  return m.type==='prepaid' ? `정액 ${won(m.paid/10000)}만원권` : `${esc(progText(m.programId))} ${m.count}회권`;
+}
+/* 판매 결제액 목록 (날짜 · 고객 이름) */
+function soldListHTML(ms, showSeller){
+  if(!ms.length) return '<div class="empty">판매 내역이 없습니다.</div>';
+  return `<table class="tbl">
+    <tr><th>날짜</th><th>고객</th><th class="r">결제액</th></tr>
+    ${ms.map(m=>`<tr>
+      <td class="num">${mdText(m.date)}</td>
+      <td><b>${esc(custName(m.customerId))}</b><div class="hint">${mshipLabel(m)}${showSeller?` · 판매 ${esc(userName(m.sellerId))}`:''}</div></td>
+      <td class="r num">${won(mshipAmount(m))}원</td></tr>`).join('')}
+    <tr style="background:#fffaf6"><td colspan="2"><b>합계 ${ms.length}건</b></td>
+      <td class="r num"><b>${won(ms.reduce((a,m)=>a+mshipAmount(m),0))}원</b></td></tr>
+  </table>`;
+}
+function openSoldList(title, ms, showSeller){ modal(title, soldListHTML(ms, showSeller)); }
+
 function renderCal(){
   CAL.ym = CAL.ym || thisYM();
   if(!isAdmin()) CAL.teacherId = currentUser.id;
   else if(CAL.teacherId===null) CAL.teacherId = '';          // '' = 전체
   const ym=CAL.ym, tid=CAL.teacherId||null, sid=CAL.storeId||null;
+  const today = todayKST();
+  if(!CAL.sel || ymOf(CAL.sel)!==ym) CAL.sel = ymOf(today)===ym ? today : `${ym}-01`;
   const rs = filterRecs({ym, teacherId:tid, storeId:sid});
+  const ms = soldMships({ym, teacherId:tid, storeId:sid});
   const custIds = new Set(rs.map(r=>r.customerId));
   const prev = prevYM(ym);
   const prevCust = new Set(filterRecs({ym:prev, teacherId:tid, storeId:sid}).map(r=>r.customerId));
   const n = daysInYM(ym), [y,mo] = ym.split('-').map(Number);
   const first = new Date(Date.UTC(y,mo-1,1)).getUTCDay();
-  const today = todayKST();
 
-  const byDay = {};
+  const byDay = {}, msByDay = {};
   rs.forEach(r=>{ (byDay[dayOf(r.date)] = byDay[dayOf(r.date)] || []).push(r); });
+  ms.forEach(m=>{ (msByDay[dayOf(m.date)] = msByDay[dayOf(m.date)] || []).push(m); });
 
   const cells = [];
   for(let i=0;i<first;i++) cells.push('<div class="cell off"></div>');
   for(let d=1; d<=n; d++){
-    const list = byDay[d]||[];
+    const list = byDay[d]||[], sold = msByDay[d]||[];
     const date = `${ym}-${P2(d)}`;
     const amt  = sumReal(list);
     const names = [...new Set(list.map(r=>`${custName(r.customerId)}(${userName(r.teacherId)})`))];
-    cells.push(`<div class="cell ${list.length?'has':''} ${date===today?'today':''}"
-        ${list.length?`onclick="calDay('${date}')"`:''}>
+    cells.push(`<div class="cell ${list.length||sold.length?'has':''} ${date===today?'today':''} ${date===CAL.sel?'sel':''}"
+        onclick="calPick('${date}')">
       <div class="d">${d}</div>
-      ${list.length?`<div class="amt">${won(amt)}</div>
-        ${names.slice(0,3).map(x=>`<div class="nm">${esc(x)}</div>`).join('')}
-        ${names.length>3?`<div class="nm">외 ${names.length-3}건</div>`:''}`:''}
+      ${list.length?`<div class="amt">${won(amt)}</div>`:''}
+      ${sold.length?`<div class="sold">판매 ${won(sold.reduce((a,m)=>a+mshipAmount(m),0))}</div>`:''}
+      ${names.slice(0,3).map(x=>`<div class="nm">${esc(x)}</div>`).join('')}
+      ${names.length>3?`<div class="nm">외 ${names.length-3}건</div>`:''}
     </div>`);
   }
 
   const diff = custIds.size - prevCust.size;
+  const who = CAL.teacherId?esc(userName(CAL.teacherId)):'전체';
   document.getElementById('p-cal').innerHTML = `
   ${isAdmin()?`<div class="seg">
     <button class="${!CAL.teacherId?'on':''}" onclick="CAL.teacherId='';renderCal()">전체</button>
@@ -1930,7 +1965,9 @@ function renderCal(){
     <button class="btn btn-ghost btn-xs" onclick="CAL.ym=prevYM(CAL.ym);renderCal()"><i class="bi bi-chevron-left"></i></button>
     <div class="fw-bold mx-2" style="font-size:.95rem">${ymText(ym)}</div>
     <button class="btn btn-ghost btn-xs" onclick="CAL.ym=nextYM(CAL.ym);renderCal()"><i class="bi bi-chevron-right"></i></button>
-    <div class="ms-auto hint">${CAL.teacherId?esc(userName(CAL.teacherId)):'전체'}</div>
+    <input type="date" class="form-control form-control-sm ms-2" style="max-width:150px" value="${CAL.sel}"
+      onchange="if(this.value){CAL.sel=this.value;CAL.ym=ymOf(this.value);renderCal()}">
+    <div class="ms-auto hint">${who}</div>
   </div>
 
   <div class="stat-grid mb-2">
@@ -1941,13 +1978,18 @@ function renderCal(){
     <div class="stat"><div class="lbl">관리 인정 매출</div><div class="val sm num">${won(sumReal(rs))}원</div></div>
     <div class="stat"><div class="lbl">${CAL.teacherId?feeLabel(getUser(CAL.teacherId)):'수수료 합계'}</div>
       <div class="val sm num">${won(sumFee(rs))}원</div></div>
+    <div class="stat" style="cursor:pointer" onclick="calSoldMonth()"><div class="lbl">회원권 판매 결제액 <i class="bi bi-chevron-right"></i></div>
+      <div class="val sm num">${won(ms.reduce((a,m)=>a+mshipAmount(m),0))}원</div>
+      <div class="hint">${ms.length}건 · 누르면 날짜·고객</div></div>
   </div>
 
   <div class="card2">
     <div class="cal mb-1">${['일','월','화','수','목','금','토'].map(d=>`<div class="dow">${d}</div>`).join('')}</div>
     <div class="cal">${cells.join('')}</div>
-    <div class="hint mt-2">날짜를 누르면 그날 관리한 고객 내역이 보입니다.</div>
+    <div class="hint mt-2">날짜를 누르면 아래에 그날 금액과 고객 내역이 나옵니다.</div>
   </div>
+
+  <div class="card2" id="calDayBox">${calDayHTML(CAL.sel)}</div>
 
   <div class="card2">
     <div class="sec-t"><i class="bi bi-person-check"></i>이번 달 고객별 방문</div>
@@ -1961,17 +2003,33 @@ function renderCal(){
     </table></div>`:'<div class="empty">아직 관리 내역이 없습니다.</div>'}
   </div>`;
 }
-function calDay(date){
-  const rs = filterRecs({date, teacherId:CAL.teacherId||null, storeId:CAL.storeId||null});
-  modal(`${date.slice(5).replace('-','월 ')}일 · ${rs.length}건`, `
-    <div class="kv"><span>관리 인정 매출</span><b class="num">${wonW(sumReal(rs))}</b></div>
-    <div class="kv"><span>${CAL.teacherId?feeLabel(getUser(CAL.teacherId)):'수수료'}</span><b class="num">${wonW(sumFee(rs))}</b></div>
-    <hr class="soft">
-    <table class="tbl">${rs.map(r=>`<tr>
+function calPick(date){
+  CAL.sel = date;
+  renderCal();
+  document.getElementById('calDayBox')?.scrollIntoView({behavior:'smooth', block:'nearest'});
+}
+function calSoldMonth(){
+  const tid=CAL.teacherId||null;
+  openSoldList(`${ymText(CAL.ym)} 회원권 판매 · ${tid?esc(userName(tid)):'전체'}`,
+    soldMships({ym:CAL.ym, teacherId:tid, storeId:CAL.storeId||null}), !tid);
+}
+function calDayHTML(date){
+  const tid=CAL.teacherId||null, sid=CAL.storeId||null;
+  const rs = filterRecs({date, teacherId:tid, storeId:sid});
+  const ms = soldMships({date, teacherId:tid, storeId:sid});
+  const msAmt = ms.reduce((a,m)=>a+mshipAmount(m),0);
+  return `
+    <div class="sec-t"><i class="bi bi-calendar-check"></i>${mdText(date)} (${['일','월','화','수','목','금','토'][new Date(date+'T00:00:00').getDay()]})</div>
+    <div class="kv"><span>관리 인정 매출 <span class="hint">${rs.length}건</span></span><b class="num" style="color:var(--o)">${wonW(sumReal(rs))}</b></div>
+    <div class="kv"><span>${tid?feeLabel(getUser(tid)):'수수료'}</span><b class="num">${wonW(sumFee(rs))}</b></div>
+    <div class="kv"><span>회원권 판매 결제액 <span class="hint">${ms.length}건</span></span><b class="num">${wonW(msAmt)}</b></div>
+    ${rs.length?`<hr class="soft"><table class="tbl">${rs.map(r=>`<tr>
       <td><b>${esc(custName(r.customerId))}</b><div class="hint">${esc(userName(r.teacherId))} · ${esc(storeName(r.storeId))}</div></td>
       <td>${recProgDot(r)} ${recProgTag(r)}
         <div class="hint">${esc(usedText(r))}</div></td>
-      <td class="r num">${won(r.real)}원</td></tr>`).join('')}</table>`);
+      <td class="r num">${won(r.real)}원</td></tr>`).join('')}</table>`:''}
+    ${ms.length?`<hr class="soft"><div class="hint mb-1"><b>회원권 판매</b></div>${soldListHTML(ms, !tid)}`:''}
+    ${!rs.length&&!ms.length?'<div class="empty">이 날은 내역이 없습니다.</div>':''}`;
 }
 
 /* ═══════════════════════════════════════════════════
@@ -2489,6 +2547,10 @@ function storeSummaryHTML(ym){
   </div>`;
 }
 
+function openSettleSold(uid_, ym){
+  const ms = settleOf(uid_, ym, isAdmin()&&SET_STORE||undefined).msList.slice().sort((a,b)=>a.date.localeCompare(b.date));
+  openSoldList(`${esc(userName(uid_))} · ${ymText(ym)} 회원권 판매`, ms, false);
+}
 function settleCardHTML(s, ym){
   const u=s.user, et=empOf(u);
   return `<div class="card2">
@@ -2515,7 +2577,7 @@ function settleCardHTML(s, ym){
     ${isAdmin()?`<div class="kv" style="background:#f8f6f4;border-radius:7px;padding:5px 8px">
       <span>매장 몫 <span class="hint">인정매출 − 관리 ${feeLabel(u)} · 관리자만 표시</span></span>
       <b class="num">${wonW(s.storeShare)}</b></div>`:''}
-    <div class="kv"><span>회원권 판매 인센티브 <span class="hint">${s.msList.length?`${s.msList.length}건 · 결제액 ${won(s.msAmt)}원`:'판매 없음'}</span></span>
+    <div class="kv" ${s.msList.length?`style="cursor:pointer" onclick="openSettleSold('${u.id}','${ym}')"`:''}><span>회원권 판매 인센티브 <span class="hint">${s.msList.length?`${s.msList.length}건 · <u style="color:var(--o)">결제액 ${won(s.msAmt)}원</u> <i class="bi bi-chevron-right"></i>`:'판매 없음'}</span></span>
       <b class="num">${s.msInc?wonW(s.msInc):'–'}</b></div>
     ${s.scoped? `<div class="kv"><span><b>${esc(storeName(SET_STORE))} 소계</b></span>
         <b class="num" style="color:var(--o);font-size:1.05rem">${wonW(s.gross)}</b></div>
