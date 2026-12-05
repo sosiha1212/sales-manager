@@ -1550,14 +1550,21 @@ function recentListHTML(){
         <td>${recProgDot(r)} ${recProgTag(r)}<div class="hint">${esc(usedText(r))}${r.canceled?' · <span style="color:var(--bad)">취소됨</span>':''}</div></td>
         <td class="r num">${won(r.real)}</td>
         <td class="r num">${won(r.fee)}</td>
-        <td class="r">${(isAdmin()&&!r.canceled)?`<button class="btn btn-ghost btn-xs" onclick="openRecord('${r.id}')">수정</button>`:''}</td>
+        <td class="r">${canEditRec(r)?`<button class="btn btn-ghost btn-xs" onclick="openRecord('${r.id}')">수정</button>`:''}</td>
       </tr>`).join('')}
     </table></div>` : '<div class="empty">입력된 관리 내역이 없습니다.</div>'}
   </div>`;
 }
 
+/* 관리 기록 수정·취소·삭제 — 관리자는 전체, 선생님은 본인 기록 */
+function canEditRec(r){ return !!r && !!currentUser && (isAdmin() || r.teacherId===currentUser.id); }
+function recEditOnly(r){
+  if(canEditRec(r)) return true;
+  toast('본인 기록만 수정할 수 있습니다','bad'); return false;
+}
 function openRecord(id){
   const r = db.records.find(x=>x.id===id); if(!r) return;
+  const ed = canEditRec(r);
   modal(`관리 내역 · ${r.date}`, `
     <div class="kv"><span>고객</span><b>${esc(custName(r.customerId))}</b></div>
     <div class="kv"><span>지점 / 선생님</span><b>${esc(storeName(r.storeId))} · ${esc(userName(r.teacherId))}</b></div>
@@ -1570,7 +1577,7 @@ function openRecord(id){
     <div class="kv"><span>수수료 (${pct(r.rate,0)})</span><b>${wonW(r.fee)}</b></div>
     ${r.memo?`<div class="kv"><span>메모</span><b>${esc(r.memo)}</b></div>`:''}
     <hr class="soft">
-    ${isAdmin()?`<div class="gridin">
+    ${ed?`<div class="gridin">
       <div><div class="form-label">날짜</div>
         <input type="date" id="edDate" class="form-control" value="${r.date}"></div>
       <div><div class="form-label">담당 선생님</div>
@@ -1581,17 +1588,18 @@ function openRecord(id){
     <div class="hint mt-1">날짜를 바꾸면 그 달 정산으로 옮겨가고, 담당을 바꾸면 수수료도 함께 옮겨갑니다.</div>
     <div class="form-label mt-2">관리 인정 매출 (수수료 자동 재계산)</div>`
     :`<div class="form-label">관리 인정 매출</div>`}
-    <input type="text" inputmode="numeric" id="edReal" class="form-control money" value="${won(r.real)}" oninput="fmtMoney(this)" ${isAdmin()?'':'readonly'}>
+    <input type="text" inputmode="numeric" id="edReal" class="form-control money" value="${won(r.real)}" oninput="fmtMoney(this)" ${ed?'':'readonly'}>
     <div class="hint mt-1">회원권 차감액은 그대로 유지됩니다. 차감까지 되돌리려면 「관리 취소」를 사용하세요.</div>
     ${r.history?.length?`<hr class="soft"><div class="form-label">변경 이력</div>${r.history.map(h=>`<div class="hint">· ${esc(h)}</div>`).join('')}`:''}
-  `, `${isAdmin()?`<button class="btn btn-ghost btn-sm" style="color:var(--bad);border-color:#f3c9c9"
-          onclick="deleteRecord('${r.id}')"><i class="bi bi-trash"></i> 삭제</button>`:''}
-      ${isAdmin()?`<button class="btn btn-ghost btn-sm" onclick="cancelRecord('${r.id}')">관리 취소</button>`:''}
-      <button class="btn btn-o btn-sm" onclick="saveRecordEdit('${r.id}')">저장</button>`);
+  `, ed?`<button class="btn btn-ghost btn-sm" style="color:var(--bad);border-color:#f3c9c9"
+          onclick="deleteRecord('${r.id}')"><i class="bi bi-trash"></i> 삭제</button>
+      ${r.canceled?'':`<button class="btn btn-ghost btn-sm" onclick="cancelRecord('${r.id}')">관리 취소</button>`}
+      <button class="btn btn-o btn-sm" onclick="saveRecordEdit('${r.id}')">저장</button>`
+    : '<button class="btn btn-ghost btn-sm" data-bs-dismiss="modal">닫기</button>');
 }
 function saveRecordEdit(id){
-  if(!adminOnly()) return;
   const r = db.records.find(x=>x.id===id); if(!r) return;
+  if(!recEditOnly(r)) return;
   const v  = R(num(document.getElementById('edReal').value));
   const dEl = document.getElementById('edDate'), tEl = document.getElementById('edTeacher');
   const nd = (dEl && dEl.value) || r.date;
@@ -1618,8 +1626,8 @@ function saveRecordEdit(id){
 }
 /* 잘못 입력한 기록을 아예 지운다 — 회원권 차감도 되돌린다 */
 function deleteRecord(id){
-  if(!isAdmin()){ toast('관리자만 삭제할 수 있습니다','bad'); return; }
   const r = db.records.find(x=>x.id===id); if(!r) return;
+  if(!recEditOnly(r)) return;
   const m = getMship(r.membershipId);
   const back = (!r.canceled && m)
     ? (r.payType==='prepaid' ? `회원권 잔액 ${wonW(r.deduct)}가 복구됩니다.` : `회원권 ${r.units}회가 복구됩니다.`)
@@ -1632,6 +1640,7 @@ function deleteRecord(id){
 }
 function cancelRecord(id){
   const r = db.records.find(x=>x.id===id); if(!r || r.canceled) return;
+  if(!recEditOnly(r)) return;
   if(!confirm('이 관리를 취소합니다. 회원권 잔액·횟수와 수수료가 함께 복원됩니다.')) return;
   applyMship(r, -1);
   r.canceled=true; r.canceledAt=new Date().toISOString(); r.canceledBy=currentUser.id;
@@ -1837,11 +1846,12 @@ function teacherDashHTML(ym, sid, today, isCur){
   <div class="card2">
     <div class="sec-t"><i class="bi bi-list-ul"></i>이번 달 내역</div>
     ${mRecs.length?`<div class="scroll-x"><table class="tbl">
-      <tr><th>날짜</th><th>고객</th><th>관리</th><th class="r">인정매출</th><th class="r">수수료</th></tr>
+      <tr><th>날짜</th><th>고객</th><th>관리</th><th class="r">인정매출</th><th class="r">수수료</th><th></th></tr>
       ${mRecs.slice().sort((a,b)=>b.date.localeCompare(a.date)).map(r=>`<tr>
         <td class="num">${r.date.slice(5)}</td><td>${esc(custName(r.customerId))}</td>
         <td>${recProgDot(r)} ${recProgTag(r)}</td>
-        <td class="r num">${won(r.real)}</td><td class="r num">${won(r.fee)}</td></tr>`).join('')}
+        <td class="r num">${won(r.real)}</td><td class="r num">${won(r.fee)}</td>
+        <td class="r">${canEditRec(r)?`<button class="btn btn-ghost btn-xs" onclick="openRecord('${r.id}')">수정</button>`:''}</td></tr>`).join('')}
     </table></div>`:'<div class="empty">내역이 없습니다.</div>'}
   </div>`;
 }
@@ -2027,7 +2037,8 @@ function calDayHTML(date){
       <td><b>${esc(custName(r.customerId))}</b><div class="hint">${esc(userName(r.teacherId))} · ${esc(storeName(r.storeId))}</div></td>
       <td>${recProgDot(r)} ${recProgTag(r)}
         <div class="hint">${esc(usedText(r))}</div></td>
-      <td class="r num">${won(r.real)}원</td></tr>`).join('')}</table>`:''}
+      <td class="r num">${won(r.real)}원
+        ${canEditRec(r)?`<div><button class="btn btn-ghost btn-xs mt-1" onclick="openRecord('${r.id}')">수정</button></div>`:''}</td></tr>`).join('')}</table>`:''}
     ${ms.length?`<hr class="soft"><div class="hint mb-1"><b>회원권 판매</b></div>${soldListHTML(ms, !tid)}`:''}
     ${!rs.length&&!ms.length?'<div class="empty">이 날은 내역이 없습니다.</div>':''}`;
 }
@@ -3545,7 +3556,7 @@ function setEtcHTML(){
     <div class="scroll-x"><table class="tbl">
       <tr><th>화면</th><th>선생님</th></tr>
       <tr><td>대시보드</td><td>본인 실적·수수료만 (지점 전체 매출 안 보임)</td></tr>
-      <tr><td>관리 입력</td><td>본인 입력만 조회·저장 (수정·취소는 관리자)</td></tr>
+      <tr><td>관리 입력</td><td>본인 입력만 조회·저장·수정·취소·삭제</td></tr>
       <tr><td>캘린더</td><td>본인 달력만</td></tr>
       <tr><td>고객·회원권</td><td>고객 잔액·횟수 조회, 회원권 등록 가능</td></tr>
       <tr><td>정산</td><td>본인 정산만 · 추가비용은 신청만(관리자 승인)</td></tr>
